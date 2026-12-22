@@ -49,6 +49,7 @@ import { backupService } from './src/backup/BackupService';
 import { GoogleDriveService, GoogleDriveStatus } from './src/backup/GoogleDriveService';
 import { AIService, AIProvider, extractJsonFromResponse } from './src/ai/AIService';
 import { ReminderService } from './src/notes/ReminderService';
+import { ReminderFeedbackModal, ReminderFeedbackState } from './src/notes/ReminderFeedbackModal';
 import * as Notifications from 'expo-notifications';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import * as Linking from 'expo-linking';
@@ -622,6 +623,7 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
   const [newNoteCalendarEventId, setNewNoteCalendarEventId] = useState<string | null>(null);
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [showDatePickerNative, setShowDatePickerNative] = useState(false);
+  const [reminderFeedback, setReminderFeedback] = useState<ReminderFeedbackState | null>(null);
   const [reminderSelectedDate, setReminderSelectedDate] = useState<Date>(() => {
     const d = new Date();
     d.setDate(d.getDate() + 1);
@@ -1804,7 +1806,11 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
     noteStateRef.current.reminderAt = null;
     noteStateRef.current.calendarEventId = null;
     setShowDatePicker(false);
-    Alert.alert('Éxito', 'Recordatorio eliminado.');
+    setReminderFeedback({
+      type: 'deleted',
+      title: 'Recordatorio eliminado',
+      message: 'Ya no recibirás alertas ni avisos de calendario para esta nota.',
+    });
   };
 
   const applyReminderDate = async (finalDate: Date) => {
@@ -1813,12 +1819,13 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
       const isSameDay = finalDate.getDate() === now.getDate() &&
                         finalDate.getMonth() === now.getMonth() &&
                         finalDate.getFullYear() === now.getFullYear();
-      Alert.alert(
-        isSameDay ? 'Hora pasada' : 'Fecha inválida',
-        isSameDay 
-          ? 'No podés seleccionar una hora que ya pasó el día de hoy. Elegí una hora futura.' 
-          : 'El recordatorio debe ser en una fecha y hora futuras.'
-      );
+      setReminderFeedback({
+        type: 'warning',
+        title: isSameDay ? 'Hora pasada' : 'Fecha inválida',
+        message: isSameDay
+          ? 'No podés seleccionar una hora que ya pasó el día de hoy. Elegí una hora futura.'
+          : 'El recordatorio debe ser en una fecha y hora futuras.',
+      });
       return;
     }
 
@@ -1828,7 +1835,11 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
       await performAutosave({ flush: true });
       noteId = noteStateRef.current.editingNoteId;
       if (!noteId) {
-        Alert.alert('Error', 'Escribe un título o contenido para crear la nota antes de agregar un recordatorio.');
+        setReminderFeedback({
+          type: 'warning',
+          title: 'Nota vacía',
+          message: 'Escribí un título o contenido para guardar la nota antes de agregar un recordatorio.',
+        });
         return;
       }
     }
@@ -1843,10 +1854,12 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
     );
 
     if (permissionDenied || (!notificationId && !calendarEventId && Platform.OS !== 'web')) {
-      Alert.alert(
-        'Permiso denegado',
-        'No se pudo programar el recordatorio. Activá las notificaciones y alarmas exactas para Bunker Notas en los ajustes de tu dispositivo.'
-      );
+      setShowDatePicker(false);
+      setReminderFeedback({
+        type: 'permission',
+        title: 'Permiso requerido',
+        message: 'No se pudo programar el recordatorio. Activá las notificaciones y alarmas exactas para Bunker Notas en los ajustes de tu dispositivo.',
+      });
       return;
     }
 
@@ -1859,8 +1872,15 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
     isDirtyRef.current = true;
     await performAutosave({ flush: true });
 
-    Alert.alert('Éxito', `Recordatorio programado para el ${finalDate.toLocaleString()}`);
     setShowDatePicker(false);
+    setReminderFeedback({
+      type: 'scheduled',
+      title: '¡Recordatorio programado!',
+      scheduledDate: finalDate,
+      noteTitle: newNoteTitle || 'Nota sin título',
+      isSecure: newNoteSecure,
+      syncedToCalendar: !!calendarEventId,
+    });
   };
 
   const closeCreateModal = () => {
@@ -4079,6 +4099,12 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
               }}
             />
           )}
+
+      {/* MODAL DE AVISO DE RECORDATORIOS (ESTILO BUNKER) */}
+      <ReminderFeedbackModal
+        feedback={reminderFeedback}
+        onClose={() => setReminderFeedback(null)}
+      />
 
       {/* PIN MODAL ESTILO BANCO GALICIA */}
       <Modal visible={pinModalVisible} animationType="slide" transparent onRequestClose={closePinModal}>
