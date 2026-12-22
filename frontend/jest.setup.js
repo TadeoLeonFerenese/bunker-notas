@@ -15,10 +15,16 @@ jest.mock('expo-modules-core', () => {
 // Mock expo-file-system and expo-file-system/legacy
 const mockFileSystem = {
   documentDirectory: '/mock/documents/',
+  cacheDirectory: '/mock/cache/',
+  EncodingType: {
+    UTF8: 'utf8',
+    Base64: 'base64',
+  },
   writeAsStringAsync: jest.fn(() => Promise.resolve('/mock/backup.bunker')),
   readAsStringAsync: jest.fn(() => Promise.resolve('{"version":"1.0.0","notes":[]}')),
   getInfoAsync: jest.fn(() => Promise.resolve({ exists: true })),
   copyAsync: jest.fn(() => Promise.resolve()),
+  moveAsync: jest.fn(() => Promise.resolve()),
   deleteAsync: jest.fn(() => Promise.resolve()),
 };
 

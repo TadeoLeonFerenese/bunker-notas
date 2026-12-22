@@ -82,7 +82,12 @@ const LocalAuthentication = require('expo-local-authentication');
 jest.mock('../../src/notes/encryption', () => ({
   encryption: {
     encrypt: jest.fn((text) => `encrypted_${text}`),
+    encryptVerified: jest.fn((text) => `encrypted_${text}`),
     decrypt: jest.fn((text) => text.replace('encrypted_', '')),
+    decryptStrict: jest.fn((text) => {
+      if (!text) return '';
+      return text.replace('encrypted_', '');
+    }),
     setSessionKey: jest.fn(),
     clearSessionKey: jest.fn(),
     hasSessionKey: jest.fn(() => true),

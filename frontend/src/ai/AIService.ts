@@ -63,15 +63,16 @@ export const AIService = {
 
   async transcribeGemini(audioUri: string, apiKey: string): Promise<AIResponse> {
     try {
+      const cleanKey = sanitizeApiKey(apiKey);
       const base64Data = await this.getAudioBase64(audioUri);
       let modelName = 'gemini-3.5-flash';
-      let url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey.trim()}`;
+      let url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
       
       let response = await fetch(url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey.trim(),
+          'x-goog-api-key': cleanKey,
         },
         body: JSON.stringify({
           contents: [{
@@ -93,12 +94,12 @@ export const AIService = {
       let data = await response.json();
       if (!response.ok && data.error?.message && (data.error.message.includes('not found') || data.error.message.includes('not supported'))) {
         modelName = 'gemini-1.5-flash';
-        url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey.trim()}`;
+        url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
         const fallbackResp = await fetch(url, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey.trim(),
+            'x-goog-api-key': cleanKey,
           },
           body: JSON.stringify({
             contents: [{
@@ -157,7 +158,7 @@ export const AIService = {
       const response = await fetch(url, {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${apiKey.trim()}`,
+          'Authorization': `Bearer ${sanitizeApiKey(apiKey)}`,
           // Let browser/fetch set Content-Type header with the boundary
         },
         body: formData,
@@ -200,7 +201,7 @@ export const AIService = {
       const response = await fetch(url, {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${apiKey.trim()}`,
+          'Authorization': `Bearer ${sanitizeApiKey(apiKey)}`,
         },
         body: formData,
       });
@@ -231,15 +232,15 @@ export const AIService = {
 
   async ask(prompt: string, apiKey: string, provider: AIProvider, model?: string): Promise<AIResponse> {
     try {
+      const cleanKey = sanitizeApiKey(apiKey);
       if (provider === 'gemini') {
         const modelName = model && model.trim() ? model.trim() : 'gemini-3.5-flash';
-        let url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey.trim()}`;
-        console.log(`[AIService Gemini Request] Sending ask prompt to Gemini model ${modelName}...`);
+        let url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
         let response = await fetch(url, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey.trim(),
+            'x-goog-api-key': cleanKey,
           },
           body: JSON.stringify({
             systemInstruction: {
@@ -250,20 +251,18 @@ export const AIService = {
         });
 
         let data = await response.json();
-        console.log(`[AIService Gemini Response] Status: ${response.status}`, JSON.stringify(data));
         
         // If Google rejects or suggests a new model ("Please update your code to use models/..."), extract it dynamically!
         if (!response.ok && data.error?.message) {
           const suggestedMatch = data.error.message.match(/use models\/([a-zA-Z0-9.-]+)/);
           const fallbackModel = suggestedMatch ? suggestedMatch[1] : (modelName === 'gemini-3.5-flash' ? 'gemini-3.6-flash' : 'gemini-3.5-flash');
           
-          console.log(`[AIService Gemini Fallback] Retrying with dynamically discovered model ${fallbackModel}...`);
-          const fallbackUrl = `https://generativelanguage.googleapis.com/v1beta/models/${fallbackModel}:generateContent?key=${apiKey.trim()}`;
+          const fallbackUrl = `https://generativelanguage.googleapis.com/v1beta/models/${fallbackModel}:generateContent`;
           const fallbackResp = await fetch(fallbackUrl, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              'x-goog-api-key': apiKey.trim(),
+              'x-goog-api-key': cleanKey,
             },
             body: JSON.stringify({
               systemInstruction: {
@@ -287,12 +286,11 @@ export const AIService = {
       } else if (provider === 'openai') {
         const url = 'https://api.openai.com/v1/chat/completions';
         const modelName = model && model.trim() ? model.trim() : 'gpt-4o-mini';
-        console.log(`[AIService OpenAI Request] Sending ask prompt to OpenAI model ${modelName}...`);
         const response = await fetch(url, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'Authorization': `Bearer ${apiKey.trim()}`,
+            'Authorization': `Bearer ${cleanKey}`,
           },
           body: JSON.stringify({
             model: modelName,
@@ -304,7 +302,6 @@ export const AIService = {
         });
 
         const data = await response.json();
-        console.log(`[AIService OpenAI Response] Status: ${response.status}`, JSON.stringify(data));
 
         if (!response.ok) {
           return { error: data.error?.message || data.message || `HTTP ${response.status}: Error en OpenAI API` };
@@ -312,7 +309,7 @@ export const AIService = {
 
         return { text: data.choices?.[0]?.message?.content || '' };
       } else if (provider === 'groq') {
-        const isXAI = apiKey.trim().startsWith('xai-');
+        const isXAI = cleanKey.startsWith('xai-');
         const url = isXAI 
           ? 'https://api.x.ai/v1/chat/completions' 
           : 'https://api.groq.com/openai/v1/chat/completions';
@@ -325,13 +322,12 @@ export const AIService = {
           modelName = 'llama-3.3-70b-versatile';
         }
 
-        console.log(`[AIService ${isXAI ? 'xAI Grok' : 'Groq'} Request] Sending ask prompt to model ${modelName}...`);
         const response = await fetch(url, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             'Accept': 'application/json',
-            'Authorization': `Bearer ${apiKey.trim()}`,
+            'Authorization': `Bearer ${cleanKey}`,
           },
           body: JSON.stringify({
             model: modelName,
@@ -343,7 +339,6 @@ export const AIService = {
         });
 
         const data = await response.json();
-        console.log(`[AIService ${isXAI ? 'xAI Grok' : 'Groq'} Response] Status: ${response.status}`, JSON.stringify(data));
 
         if (!response.ok) {
           return { error: data.error?.message || data.message || `HTTP ${response.status}: Error en ${isXAI ? 'xAI Grok' : 'Groq'} API` };
@@ -355,12 +350,11 @@ export const AIService = {
         const url = 'https://openrouter.ai/api/v1/chat/completions';
         const rawModel = model && model.trim() ? model.trim() : 'openrouter/free';
         const modelName = (rawModel === 'command-r' || rawModel === 'gpt-4o-mini' || rawModel === 'deepseek/deepseek-r1:free') ? 'openrouter/free' : rawModel;
-        console.log(`[AIService OpenRouter Request] Sending ask prompt to OpenRouter model ${modelName}...`);
         const response = await fetch(url, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'Authorization': `Bearer ${apiKey.trim()}`,
+            'Authorization': `Bearer ${cleanKey}`,
             'HTTP-Referer': 'https://bunker-notas.app',
             'X-Title': 'Bunker Notas',
           },
@@ -374,7 +368,6 @@ export const AIService = {
         });
 
         const data = await response.json();
-        console.log(`[AIService OpenRouter Response] Status: ${response.status}`, JSON.stringify(data));
 
         if (!response.ok) {
           return { error: data.error?.message || data.message || (typeof data === 'string' ? data : JSON.stringify(data)) || `HTTP ${response.status}: Error en OpenRouter API` };
@@ -383,7 +376,7 @@ export const AIService = {
         return { text: data.choices?.[0]?.message?.content || '' };
       }
     } catch (e: any) {
-      console.error('[AIService Request Exception]', e);
+      console.error('[AIService Request Exception]', e?.message || 'network_error');
       return { error: e.message || 'Error de red / excepción de fetch' };
     }
   },
@@ -397,8 +390,7 @@ export const AIService = {
     }
 
     try {
-      console.log(`[AIService Gemini Validate] Probing models with key ${masked}...`);
-      const modelsUrl = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cleanKey)}`;
+      const modelsUrl = 'https://generativelanguage.googleapis.com/v1beta/models';
       const modelsResp = await fetch(modelsUrl, {
         method: 'GET',
         headers: {
@@ -408,7 +400,6 @@ export const AIService = {
       });
 
       const modelsData = await modelsResp.json();
-      console.log(`[AIService Gemini Validate] Models probe status: ${modelsResp.status}`, JSON.stringify(modelsData));
 
       if (!modelsResp.ok) {
         const httpStatus = modelsResp.status;
@@ -440,8 +431,6 @@ export const AIService = {
       const supported = rawModels
         .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
         .map(m => m.name.replace(/^models\//, ''));
-
-      console.log(`[AIService Gemini Validate] Supported models found:`, supported);
 
       const cleanRequested = requestedModel ? requestedModel.trim().replace(/^models\//, '') : '';
       let targetModel = cleanRequested && (cleanRequested === 'gemini-3.5-flash' || cleanRequested === 'gemini-3.6-flash' || supported.includes(cleanRequested))
@@ -617,7 +606,7 @@ export const AIService = {
       if (provider === 'gemini') {
         const priorityModels = ['gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'];
         try {
-          const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cleanKey)}`;
+          const url = 'https://generativelanguage.googleapis.com/v1beta/models';
           const resp = await fetch(url, {
             method: 'GET',
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey },

@@ -38,12 +38,23 @@ describe('AIService - Integración con IAs (Gemini y OpenAI)', () => {
         json: async () => mockResponse,
       });
 
+      const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
       const response = await AIService.ask('Hola', 'fake-api-key', 'gemini');
       expect(response.text).toBe('Respuesta simulada de Gemini');
       expect(global.fetch).toHaveBeenCalledWith(
-        expect.stringContaining('v1beta/models/gemini-3.5-flash:generateContent?key=fake-api-key'),
-        expect.any(Object)
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent',
+        expect.objectContaining({
+          headers: expect.objectContaining({
+            'x-goog-api-key': 'fake-api-key',
+          }),
+        })
       );
+      const calledUrl = (global.fetch as jest.Mock).mock.calls[0][0] as string;
+      expect(calledUrl).not.toContain('key=');
+      // Zero-Knowledge: jamás loguear el contenido de respuesta del LLM
+      const loggedStr = logSpy.mock.calls.map(c => c.join(' ')).join('\n');
+      expect(loggedStr).not.toContain('Respuesta simulada de Gemini');
+      logSpy.mockRestore();
     });
 
     it('debe respetar el modelo específico solicitado en Gemini sin mutarlo', async () => {
@@ -65,9 +76,15 @@ describe('AIService - Integración con IAs (Gemini y OpenAI)', () => {
       const response = await AIService.ask('Hola', 'fake-api-key', 'gemini', 'gemini-2.5-pro');
       expect(response.text).toBe('Respuesta Pro');
       expect(global.fetch).toHaveBeenCalledWith(
-        expect.stringContaining('v1beta/models/gemini-2.5-pro:generateContent?key=fake-api-key'),
-        expect.any(Object)
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent',
+        expect.objectContaining({
+          headers: expect.objectContaining({
+            'x-goog-api-key': 'fake-api-key',
+          }),
+        })
       );
+      const calledUrl = (global.fetch as jest.Mock).mock.calls[0][0] as string;
+      expect(calledUrl).not.toContain('key=');
     });
 
     it('debe consultar OpenAI correctamente y devolver el texto', async () => {
@@ -201,6 +218,8 @@ describe('AIService - Integración con IAs (Gemini y OpenAI)', () => {
 
       const response = await AIService.transcribe('file:///audio.m4a', 'fake-key', 'gemini');
       expect(response.text).toBe('Texto transcrito por Gemini');
+      const calledUrl = (global.fetch as jest.Mock).mock.calls[0][0] as string;
+      expect(calledUrl).not.toContain('key=');
     });
 
     it('debe transcribir con OpenAI enviando FormData', async () => {

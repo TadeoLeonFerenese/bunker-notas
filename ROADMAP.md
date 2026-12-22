@@ -190,8 +190,16 @@ Para subir Bunker Notas a la tienda oficial de Google Play Store sin rechazos ni
      * Se ocultaron condicionalmente los botones flotantes (FABs) del dashboard al abrir el modal (`!showDashboardAiModal`), eliminando el solapamiento de botones rojos debajo de las acciones "Cancelar" y "Generar".
      * Se centró el modal con overlay oscuro (`rgba(0,0,0,0.65)`), ScrollView interno y `Keyboard.dismiss()` proactivo al cerrar o cancelar.
 
-6. **Tareas Pendientes & Bugs en Seguimiento 🔍:**
-   * *Actualmente no hay bugs críticos de UI pendientes. Suite de 100 pruebas en verde.*
+6. **Blindaje Anti-Data-Loss y Limpieza de Código Muerto — Fase 1 (Completado ✅):**
+   * **Dirty Tracking por Campo y Mutex Single-Flight en Autosave:** `performAutosave` ahora rastrea cambios reales por campo (`title`, `content`, `audio`, `meta`) con actualización síncrona de `noteStateRef` y serialización single-flight (`isSavingRef`/`pendingSaveRef`). Abrir una nota en modo lectura ya NO escribe ni re-encripta SQLite, y cambiar únicamente el título nunca sobrescribe `content`.
+   * **Verificación Criptográfica Round-Trip (`encryptVerified` & `decryptStrict`):** Todo cifrado de notas y archivos verifica desencriptación round-trip antes de escribir a SQLite/disco; `decryptFile` falla en forma estricta en lugar de generar archivos temporales corruptos de 0 bytes; y `storeSecureCredential` no enmascara fallos de hardware Keychain devolviendo `true` en memoria volátil para credenciales críticas.
+   * **Aislamiento de Share Intent y Audio Seguro:** Los intents compartidos externos ahora flushean cambios previos y resetean `editingNoteId = null` para jamás sobrescribir una nota privada abierta; `handlePlayAudio` reproduce la URI desencriptada (`targetUri`) y la apertura en modo lectura no duplica archivos `.enc`.
+   * **Cancelación de Biometría y Limpieza de Código Muerto:** Se agregaron guards contra race conditions en `showPinInput`/`tryBiometricAuth`/`openEditModal` y `handleLoginSuccess` exige `sessionKey` válida; además se eliminó por completo el Viewer Modal obsoleto (`selectedNote`, `RenderHtml`, `markdownToHtml`, `pickerSource`, `handleDateChange`/`handleTimeChange`).
+   * **Blindaje Zero-Knowledge y UX — Fase 2 (Completado ✅):**
+     * **Backup Local `.bunker` Cifrado (`bunker-encrypted-v2`) y Deduplicación:** `backupService.exportNotes()` ahora cifra todo el payload con `encryptVerified` dentro de un sobre Zero-Knowledge sin texto plano en disco, `pickAndImport()` mantiene retrocompatibilidad v1 + descifrado estricto v2, `importBackupData()` deduplica notas existentes, y `downloadMultimediaFromDrive()` usa `decryptStrict`.
+     * **Auto-Lock en Background + Flush Inmediato de Autosave:** Al pasar a `background`, `AppState` hace flush inmediato de cambios sucios antes del debounce de 1s y antes del backup automático; al volver a `active` tras ≥ 30s (`AUTO_LOCK_TIMEOUT_MS`), cierra el editor, limpia `sessionKey` con `encryption.clearSessionKey()` y vuelve a bloquear la bóveda (con supresión automática durante pickers del SO, biometría y OAuth).
+     * **Hardening BYOK en `AIService.ts`:** Eliminada la exposición de API key de Gemini en query params `?key=` (autenticación exclusiva vía header `x-goog-api-key`), sanitización consistente con `sanitizeApiKey` y remoción de `console.log` con payloads completos de respuestas LLM.
+     * **Fixes de Estabilidad y Búsqueda:** El buscador ya nunca matchea notas seguras contra ciphertext Base64, el listener de notificaciones usa refs frescas sin stale closure, y el placeholder animado fue extraído a `AnimatedSearchPlaceholder` memoizado (eliminando re-renders globales de `AppContent` cada 3.8s mientras se edita).
 
 ---
 

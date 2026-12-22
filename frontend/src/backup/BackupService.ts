@@ -26,14 +26,27 @@ export interface BackupData {
   notes: BackupNote[];
 }
 
+export interface EncryptedBackupEnvelope {
+  app: string;
+  format: 'bunker-encrypted-v2';
+  version: string;
+  exportedAt: string;
+  encryptedPayload: string;
+}
+
 export const backupService = {
   async exportNotes(): Promise<string> {
+    if (!encryption.hasSessionKey()) {
+      throw new Error('Bóveda bloqueada: desbloqueá la app antes de exportar un respaldo cifrado.');
+    }
+
     const notes = await database.collections.get<Note>('notes').query().fetch();
+    const exportedAt = new Date().toISOString();
 
     const backupData: BackupData = {
       app: 'Bunker Notas',
-      version: '1.0.0',
-      exportedAt: new Date().toISOString(),
+      version: '2.0.0',
+      exportedAt,
       notes: notes.map(n => {
         const raw = n as any;
         return {
@@ -50,10 +63,22 @@ export const backupService = {
       }),
     };
 
-    const json = JSON.stringify(backupData, null, 2);
+    const plaintextJson = JSON.stringify(backupData);
+    const encryptedPayload = typeof encryption.encryptVerified === 'function'
+      ? encryption.encryptVerified(plaintextJson)
+      : encryption.encrypt(plaintextJson);
+
+    const envelope: EncryptedBackupEnvelope = {
+      app: 'Bunker Notas',
+      format: 'bunker-encrypted-v2',
+      version: '2.0.0',
+      exportedAt,
+      encryptedPayload,
+    };
+
     const filename = `bunker-backup-${Date.now()}.bunker`;
     const path = `${FileSystem.cacheDirectory}${filename}`;
-    await FileSystem.writeAsStringAsync(path, json, {
+    await FileSystem.writeAsStringAsync(path, JSON.stringify(envelope), {
       encoding: FileSystem.EncodingType.UTF8,
     });
     return path;
@@ -82,12 +107,25 @@ export const backupService = {
     }
 
     const uri = result.assets[0].uri;
-    const json = await FileSystem.readAsStringAsync(uri, {
+    const rawText = await FileSystem.readAsStringAsync(uri, {
       encoding: FileSystem.EncodingType.UTF8,
     });
-    const data: BackupData = JSON.parse(json);
+    const parsed: any = JSON.parse(rawText);
 
-    return this.importBackupData(data);
+    // Soporte para formato cifrado Zero-Knowledge v2
+    if (parsed && parsed.format === 'bunker-encrypted-v2' && typeof parsed.encryptedPayload === 'string') {
+      const decrypted = typeof encryption.decryptStrict === 'function'
+        ? encryption.decryptStrict(parsed.encryptedPayload)
+        : encryption.decrypt(parsed.encryptedPayload);
+      if (!decrypted) {
+        throw new Error('No se pudo descifrar el respaldo local. Verificá que tu PIN coincida.');
+      }
+      const data: BackupData = JSON.parse(decrypted);
+      return this.importBackupData(data);
+    }
+
+    // Retrocompatibilidad con backups v1 legacy
+    return this.importBackupData(parsed as BackupData);
   },
 
   /**
@@ -142,10 +180,25 @@ export const backupService = {
       throw new Error('El archivo no es un respaldo válido de Bunker Notas');
     }
 
+    const existingNotes = await database.collections.get<Note>('notes').query().fetch();
+    const existingKeys = new Set(
+      existingNotes.map(n => {
+        const raw = n as any;
+        const createdTs = raw.createdAt ? new Date(raw.createdAt).getTime() : 0;
+        return `${n.title}::${n.content}::${!!n.isSecure}::${createdTs}`;
+      })
+    );
+
     let imported = 0;
     const batchOps: any[] = [];
     
     for (const noteData of data.notes) {
+      const dedupeKey = `${noteData.title}::${noteData.content}::${!!noteData.isSecure}::${noteData.createdAt || 0}`;
+      if (existingKeys.has(dedupeKey)) {
+        continue;
+      }
+      existingKeys.add(dedupeKey);
+
       const rawNote = {
         title: noteData.title,
         content: noteData.content,
@@ -169,9 +222,11 @@ export const backupService = {
       imported++;
     }
 
-    await database.write(async () => {
-      await database.batch(...batchOps);
-    });
+    if (batchOps.length > 0) {
+      await database.write(async () => {
+        await database.batch(...batchOps);
+      });
+    }
     return imported;
   },
 
@@ -267,8 +322,13 @@ export const backupService = {
             encoding: FileSystem.EncodingType.UTF8,
           });
         } else {
-          // Si no es seguro en disco pero estaba encriptado en Drive, lo desencriptamos y escribimos como Base64
-          const base64 = encryption.decrypt(encryptedContent);
+          // Si no es seguro en disco pero estaba encriptado en Drive, lo desencriptamos estrictamente antes de escribir
+          const base64 = typeof encryption.decryptStrict === 'function'
+            ? encryption.decryptStrict(encryptedContent)
+            : encryption.decrypt(encryptedContent);
+          if (!base64) {
+            throw new Error(`Descifrado vacío para multimedia ${filename}`);
+          }
           await FileSystem.writeAsStringAsync(localUri, base64, {
             encoding: FileSystem.EncodingType.Base64,
           });

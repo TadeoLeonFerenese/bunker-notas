@@ -142,21 +142,54 @@ describe('BackupService - MVP Punto 4: Portabilidad', () => {
     expect(secure.content).toBe('iv:salt:encrypted-value');
   });
 
-  it('should export correct JSON structure', async () => {
+  it('should export encrypted Zero-Knowledge envelope without leaking plaintext titles or content', async () => {
     const mockFS = require('expo-file-system/legacy');
-    let writtenJson = '';
-    mockFS.writeAsStringAsync.mockImplementation(async (_: string, json: string) => {
-      writtenJson = json;
+    let writtenContent = '';
+    mockFS.writeAsStringAsync.mockImplementation(async (_: string, content: string) => {
+      writtenContent = content;
     });
 
     await backupService.exportNotes();
 
-    const parsed: BackupData = JSON.parse(writtenJson);
-    expect(parsed.app).toBe('Bunker Notas');
-    expect(parsed.version).toBe('1.0.0');
-    expect(parsed.notes.length).toBeGreaterThanOrEqual(1);
-    expect(parsed.notes[0]).toHaveProperty('title');
-    expect(parsed.notes[0]).toHaveProperty('content');
-    expect(parsed.notes[0]).toHaveProperty('isSecure');
+    // Ningún dato en texto plano debe aparecer en el archivo .bunker exportado
+    expect(writtenContent).not.toContain('Test note');
+    expect(writtenContent).not.toContain('Test content');
+
+    const envelope = JSON.parse(writtenContent);
+    expect(envelope.app).toBe('Bunker Notas');
+    expect(envelope.format).toBe('bunker-encrypted-v2');
+    expect(typeof envelope.encryptedPayload).toBe('string');
+    expect(envelope.encryptedPayload.length).toBeGreaterThan(20);
+  });
+
+  it('should round-trip export and import encrypted v2 .bunker files and deduplicate on re-import', async () => {
+    const mockFS = require('expo-file-system/legacy');
+    let exportedFileContent = '';
+    mockFS.writeAsStringAsync.mockImplementation(async (_: string, content: string) => {
+      exportedFileContent = content;
+    });
+
+    await backupService.exportNotes();
+
+    // Borrar la DB local y restaurar desde el archivo cifrado v2
+    const allBefore = await database.collections.get('notes').query().fetch();
+    await database.write(async () => {
+      for (const n of allBefore) {
+        await n.destroyPermanently();
+      }
+    });
+
+    mockFS.readAsStringAsync.mockResolvedValueOnce(exportedFileContent);
+    const firstImportCount = await backupService.pickAndImport();
+    expect(firstImportCount).toBe(1);
+
+    // Re-importar el mismo archivo NO debe duplicar notas existentes
+    mockFS.readAsStringAsync.mockResolvedValueOnce(exportedFileContent);
+    const secondImportCount = await backupService.pickAndImport();
+    expect(secondImportCount).toBe(0);
+
+    const allAfter = await database.collections.get('notes').query().fetch();
+    expect(allAfter.length).toBe(1);
+    expect((allAfter[0] as any).title).toBe('Test note');
   });
 });

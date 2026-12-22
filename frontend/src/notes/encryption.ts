@@ -42,7 +42,19 @@ export const encryption = {
   },
 
   /**
-   * Desencripta un string encriptado con AES-256 real
+   * Encripta un string usando AES-256 real y verifica integridad round-trip antes de devolverlo
+   */
+  encryptVerified(plaintext: string): string {
+    const ciphertext = this.encrypt(plaintext);
+    const roundTrip = this.decrypt(ciphertext);
+    if (roundTrip !== plaintext) {
+      throw new Error('Encryption integrity check failed: ciphertext did not round-trip.');
+    }
+    return ciphertext;
+  },
+
+  /**
+   * Desencripta un string encriptado con AES-256 real (modo legacy tolerante)
    */
   decrypt(ciphertext: string): string {
     if (!sessionKey) {
@@ -54,6 +66,32 @@ export const encryption = {
     } catch (error) {
       console.error('[Decryption] Error al desencriptar contenido:', error);
       return '';
+    }
+  },
+
+  /**
+   * Desencripta estrictamente: lanza error si falta la clave de sesión o si un ciphertext no vacío produce texto vacío.
+   * Previene sobrescrituras silenciosas con string vacío en notas y archivos seguros.
+   */
+  decryptStrict(ciphertext: string): string {
+    if (!sessionKey) {
+      throw new Error('No encryption key in session. Please unlock the app first.');
+    }
+    if (!ciphertext) {
+      return '';
+    }
+    try {
+      const bytes = CryptoJS.AES.decrypt(ciphertext, sessionKey);
+      const plaintext = bytes.toString(CryptoJS.enc.Utf8);
+      if (ciphertext.trim().length > 0 && !plaintext) {
+        throw new Error('Decryption integrity failure: non-empty ciphertext produced empty plaintext.');
+      }
+      return plaintext;
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('Decryption integrity failure')) {
+        throw error;
+      }
+      throw new Error('Decryption failure: unable to decrypt ciphertext with current session key.');
     }
   },
 };
@@ -85,6 +123,13 @@ export async function verifyPin(pin: string, hash: string, salt: string): Promis
   return pinHash === hash;
 }
 
+const CRITICAL_KEYCHAIN_KEYS = new Set([
+  'app_encryption_salt',
+  'app_derived_key',
+  'app_pin_hash',
+  'app_user_pin',
+]);
+
 /**
  * Almacena credenciales en Secure Storage usando inline require para evitar crasheo en Expo Go
  */
@@ -108,6 +153,10 @@ export async function storeSecureCredential(key: string, value: string): Promise
     });
     return true;
   } catch (error) {
+    if (CRITICAL_KEYCHAIN_KEYS.has(key)) {
+      console.error('[Keychain] Falló persistencia en hardware para credencial crítica:', key);
+      return false;
+    }
     console.warn('Keychain nativo no disponible, usando fallback en memoria');
     memoryStore[key] = value;
     return true;
@@ -146,8 +195,12 @@ export async function getSecureCredential(key: string): Promise<string | null> {
  */
 export async function encryptFile(fileUri: string): Promise<string> {
   const FileSystem = require('expo-file-system/legacy');
-  const base64 = await FileSystem.readAsStringAsync(fileUri, { encoding: FileSystem.EncodingType.Base64 });
-  const encryptedData = encryption.encrypt(base64);
+  const base64Encoding = FileSystem.EncodingType?.Base64 || 'base64';
+  const base64 = await FileSystem.readAsStringAsync(fileUri, { encoding: base64Encoding });
+  if (!base64) {
+    throw new Error('Cannot encrypt empty or unreadable file.');
+  }
+  const encryptedData = encryption.encryptVerified(base64);
   const newPath = fileUri + '.enc';
   await FileSystem.writeAsStringAsync(newPath, encryptedData);
   try {
@@ -159,17 +212,26 @@ export async function encryptFile(fileUri: string): Promise<string> {
 }
 
 /**
- * Desencripta un archivo cifrado en un archivo temporal en caché
+ * Desencripta un archivo cifrado en un archivo temporal en caché.
+ * Lanza error si el descifrado falla para evitar generar archivos corruptos de 0 bytes.
  */
 export async function decryptFile(fileUri: string): Promise<string> {
   const FileSystem = require('expo-file-system/legacy');
+  const base64Encoding = FileSystem.EncodingType?.Base64 || 'base64';
   const encryptedData = await FileSystem.readAsStringAsync(fileUri);
-  const base64 = encryption.decrypt(encryptedData);
-  
+  if (!encryptedData || encryptedData.trim().length === 0) {
+    throw new Error('Encrypted file is empty or unreadable.');
+  }
+  const base64 = encryption.decryptStrict(encryptedData);
+  if (!base64) {
+    throw new Error('Decrypted file content is empty.');
+  }
+
   const extMatch = fileUri.match(/\.([a-zA-Z0-9]+)\.enc$/);
   const ext = extMatch ? extMatch[1] : 'tmp';
-  
-  const tempPath = FileSystem.cacheDirectory + 'temp_' + Date.now() + '.' + ext;
-  await FileSystem.writeAsStringAsync(tempPath, base64, { encoding: FileSystem.EncodingType.Base64 });
+
+  const baseDir = FileSystem.cacheDirectory || FileSystem.documentDirectory || '';
+  const tempPath = baseDir + 'temp_' + Date.now() + '.' + ext;
+  await FileSystem.writeAsStringAsync(tempPath, base64, { encoding: base64Encoding });
   return tempPath;
 }
