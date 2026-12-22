@@ -7,6 +7,7 @@ import { View, Text, TouchableOpacity, StyleSheet, Image } from 'react-native';
 import { BlurView } from 'expo-blur';
 import { useTheme } from '../theme/ThemeContext';
 import { withObservables } from '@nozbe/watermelondb/react';
+import { stripMarkdownForPreview } from './MarkdownRenderer';
 
 export interface Note {
   id: string;
@@ -110,15 +111,7 @@ const NoteCardBase = ({
     });
   };
 
-  const stripHtml = (html?: string) => {
-    if (!html) return '';
-    return html
-      .replace(/!\[.*?\]\(.*?\)/g, '')
-      .replace(/<[^>]*>/g, '')
-      .replace(/&nbsp;/g, ' ')
-      .replace(/[\*_~`]/g, '')
-      .trim();
-  };
+  const stripHtml = (html?: string) => stripMarkdownForPreview(html);
 
   if (isGridMode) {
     // Vista de cuadrícula (cuadrados)

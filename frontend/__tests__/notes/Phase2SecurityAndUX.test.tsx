@@ -263,4 +263,32 @@ describe('Fase 2 — Zero-Knowledge, Background Auto-Lock, Buscador Seguro y Not
     dateSpy.mockRestore();
     clearSpy.mockRestore();
   });
+
+  it('5. En modo lectura renderiza Markdown copiado de Gemini (listas y negritas) y en modo edición delega scroll al ScrollView padre (scrollEnabled=false en nativo)', async () => {
+    const geminiNote = await createNote(
+      'Receta Gemini',
+      '## Ingredientes\n* **Harina:** 500g\n1. Mezclar bien',
+      false
+    );
+    const { getByText, queryByText, getByTestId, getByPlaceholderText } = await renderAuthenticated([geminiNote]);
+
+    // Abrir la nota (entra en Modo Lectura)
+    fireEvent.press(getByText('Receta Gemini'));
+    await waitFor(() => expect(getByText('Modo lectura • Tocá para editar')).toBeTruthy());
+
+    // Modo Lectura debe renderizar Markdown real de Gemini sin asteriscos crudos
+    expect(getByText('Ingredientes')).toBeTruthy();
+    expect(getByText('Harina:')).toBeTruthy();
+    expect(getByText('•')).toBeTruthy();
+    expect(getByText('1.')).toBeTruthy();
+    expect(queryByText(/\* \*\*Harina:\*\*/)).toBeNull();
+
+    // Pasar a Modo Edición
+    fireEvent.press(getByText('Editar'));
+    await waitFor(() => expect(getByTestId('editor-edit-scrollview')).toBeTruthy());
+
+    // En nativo, el TextInput de contenido DEBE tener scrollEnabled={false} para que el ScrollView padre maneje el scroll suave
+    const contentInput = getByPlaceholderText('Nota');
+    expect(contentInput.props.scrollEnabled).toBe(false);
+  });
 });

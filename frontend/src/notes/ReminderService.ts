@@ -122,10 +122,12 @@ export class ReminderService {
     title: string,
     body: string,
     triggerDate: Date,
-    syncWithCalendar: boolean
-  ): Promise<{ notificationId: string | null; calendarEventId: string | null }> {
+    syncWithCalendar: boolean,
+    previousCalendarEventId?: string | null
+  ): Promise<{ notificationId: string | null; calendarEventId: string | null; permissionDenied?: boolean }> {
     let notificationId: string | null = null;
     let calendarEventId: string | null = null;
+    let permissionDenied = false;
 
     if (Platform.OS === 'web') {
       return { notificationId, calendarEventId };
@@ -148,6 +150,7 @@ export class ReminderService {
             body: body || 'Toca para abrir tu nota segura.',
             data: { noteId },
             sound: true,
+            priority: Notifications.AndroidNotificationPriority.MAX,
           },
           trigger: {
             type: Notifications.SchedulableTriggerInputTypes.DATE,
@@ -158,23 +161,32 @@ export class ReminderService {
       } catch (error) {
         console.error("Error programando notificación", error);
       }
+    } else {
+      permissionDenied = true;
     }
 
     // 2. Programar Evento de Calendario
     if (syncWithCalendar) {
+      if (previousCalendarEventId) {
+        await this.cancelCalendarEvent(previousCalendarEventId);
+      }
       const hasCalendarPermission = await this.requestCalendarPermissions();
       if (hasCalendarPermission) {
         try {
           const calendarId = await this.getOrCreateBunkerCalendar();
           if (calendarId) {
             const endDate = new Date(triggerDate.getTime() + 60 * 60 * 1000); // 1 hora de duración por defecto
-            
+            const deviceTimeZone =
+              typeof Intl !== 'undefined' && Intl.DateTimeFormat
+                ? Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+                : 'UTC';
+
             calendarEventId = await Calendar.createEventAsync(calendarId, {
               title: title || 'Recordatorio de Bunker Notes',
               startDate: triggerDate,
               endDate: endDate,
               notes: body,
-              timeZone: 'GMT',
+              timeZone: deviceTimeZone,
             });
           }
         } catch (error) {
@@ -183,7 +195,7 @@ export class ReminderService {
       }
     }
 
-    return { notificationId, calendarEventId };
+    return { notificationId, calendarEventId, permissionDenied };
   }
 
   /**

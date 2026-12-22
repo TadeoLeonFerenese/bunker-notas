@@ -65,4 +65,58 @@ describe('ReminderService', () => {
     expect(Notifications.cancelScheduledNotificationAsync).toHaveBeenCalledWith('note-123');
     expect(Calendar.deleteEventAsync).toHaveBeenCalledWith('event-456');
   });
+
+  it('Should set MAX priority on notification content and use local device timeZone (never hardcoded GMT) for calendar events', async () => {
+    const triggerDate = new Date(Date.now() + 120000);
+    await ReminderService.scheduleReminder(
+      'note-tz',
+      'Pagar luz',
+      'Recordatorio',
+      triggerDate,
+      true
+    );
+
+    expect(Notifications.scheduleNotificationAsync).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: expect.objectContaining({
+          priority: Notifications.AndroidNotificationPriority.MAX,
+        }),
+      })
+    );
+
+    const calCall = (Calendar.createEventAsync as jest.Mock).mock.calls[0][1];
+    expect(calCall.timeZone).not.toBe('GMT');
+    expect(typeof calCall.timeZone).toBe('string');
+    expect(calCall.timeZone.length).toBeGreaterThan(0);
+  });
+
+  it('Should return permissionDenied=true when notification permission is denied', async () => {
+    (Notifications.getPermissionsAsync as jest.Mock).mockResolvedValueOnce({ status: 'denied' });
+    (Notifications.requestPermissionsAsync as jest.Mock).mockResolvedValueOnce({ status: 'denied' });
+
+    const res = await ReminderService.scheduleReminder(
+      'note-denied',
+      'Sin permiso',
+      'Body',
+      new Date(Date.now() + 60000),
+      false
+    );
+
+    expect(res.notificationId).toBeNull();
+    expect(res.permissionDenied).toBe(true);
+    expect(Notifications.scheduleNotificationAsync).not.toHaveBeenCalled();
+  });
+
+  it('app.json should declare expo-notifications plugin and Android exact alarm permissions', () => {
+    const appJson = require('../../app.json');
+    const perms: string[] = appJson.expo.android.permissions || [];
+    expect(perms).toContain('android.permission.POST_NOTIFICATIONS');
+    expect(perms).toContain('android.permission.USE_EXACT_ALARM');
+    expect(perms).toContain('android.permission.SCHEDULE_EXACT_ALARM');
+    expect(perms).toContain('android.permission.RECEIVE_BOOT_COMPLETED');
+
+    const plugins: any[] = appJson.expo.plugins || [];
+    const hasNotifPlugin = plugins.some(p => p === 'expo-notifications' || (Array.isArray(p) && p[0] === 'expo-notifications'));
+    expect(hasNotifPlugin).toBe(true);
+  });
 });

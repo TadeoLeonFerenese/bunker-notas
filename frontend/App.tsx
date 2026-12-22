@@ -39,6 +39,7 @@ import * as ImagePicker from 'expo-image-picker';
 import * as FileSystem from 'expo-file-system/legacy';
 import LoginScreen from './src/screens/LoginScreen';
 import { NoteCard, NOTE_COLORS, NOTE_ILLUSTRATIONS } from './src/notes/NoteCard';
+import { MarkdownRenderer } from './src/notes/MarkdownRenderer';
 import { withObservables } from '@nozbe/watermelondb/react';
 import { database } from './src/database';
 import NoteModel from './src/database/Note';
@@ -46,7 +47,7 @@ import { ThemeProvider, useTheme, ThemeType } from './src/theme/ThemeContext';
 import { encryption, encryptFile, decryptFile } from './src/notes/encryption';
 import { backupService } from './src/backup/BackupService';
 import { GoogleDriveService, GoogleDriveStatus } from './src/backup/GoogleDriveService';
-import { AIService, AIProvider } from './src/ai/AIService';
+import { AIService, AIProvider, extractJsonFromResponse } from './src/ai/AIService';
 import { ReminderService } from './src/notes/ReminderService';
 import * as Notifications from 'expo-notifications';
 import DateTimePicker from '@react-native-community/datetimepicker';
@@ -196,6 +197,7 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
   }, [isAuthenticated]);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [isEditingNote, setIsEditingNote] = useState(false);
+  const [decryptedEditorImages, setDecryptedEditorImages] = useState<Record<string, string>>({});
   const [showDashboardAiModal, setShowDashboardAiModal] = useState(false);
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [isBiometricAvailable, setIsBiometricAvailable] = useState(false);
@@ -294,6 +296,7 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
   const [isValidatingKey, setIsValidatingKey] = useState(false);
   const [isAiRecording, setIsAiRecording] = useState(false);
   const [aiRecording, setAiRecording] = useState<Audio.Recording | null>(null);
+  const aiRecordingRef = useRef<Audio.Recording | null>(null);
 
   const loadModelsForProvider = async (provider: AIProvider, currentKey?: string) => {
     try {
@@ -370,6 +373,9 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
   }, [aiConfigModal, aiProvider]);
   const authActionRef = useRef<'open' | 'delete'>('open');
   const contentInputRef = useRef<any>(null);
+  const readScrollViewRef = useRef<ScrollView | null>(null);
+  const editScrollViewRef = useRef<ScrollView | null>(null);
+  const editorScrollYRef = useRef<number>(0);
   const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
   const currentSelectionRef = useRef({ start: 0, end: 0 });
   
@@ -579,9 +585,10 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
     };
     checkBiometrics();
 
-    // Listener para responder cuando el usuario toca una notificación recibida (solo nativo, usando ref fresca sin stale closure)
+    // Inicializar canal de notificaciones Android y listener de tap (solo nativo, usando ref fresca sin stale closure)
     let subscription: any = null;
     if (Platform.OS !== 'web') {
+      ReminderService.setupNotificationChannel().catch(() => {});
       subscription = Notifications.addNotificationResponseReceivedListener(response => {
         const noteId = response.notification.request.content.data?.noteId;
         if (noteId && typeof noteId === 'string') {
@@ -597,6 +604,10 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
       if (biometricTimeoutRef.current) {
         clearTimeout(biometricTimeoutRef.current);
         biometricTimeoutRef.current = null;
+      }
+      if (aiRecordingRef.current) {
+        aiRecordingRef.current.stopAndUnloadAsync().catch(() => {});
+        aiRecordingRef.current = null;
       }
     };
   }, []);
@@ -637,6 +648,8 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
   const [playbackDuration, setPlaybackDuration] = useState(0);
   const [playbackPosition, setPlaybackPosition] = useState(0);
   const recordingIntervalRef = useRef<any>(null);
+  const recordingRef = useRef<Audio.Recording | null>(null);
+  const playbackDidFinishRef = useRef<boolean>(false);
 
   // Autosave System (con dirty tracking por campo, mutex single-flight y guardia anti-pérdida de datos)
   const saveTimeoutRef = useRef<any>(null);
@@ -718,7 +731,7 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
   };
 
   const runAutosaveOnce = async () => {
-    if (recording || isRecording) {
+    if (recordingRef.current || recording || isRecording) {
       await stopAndPersistRecording();
     }
 
@@ -1003,30 +1016,44 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
   }, [newNoteTitle, newNoteContent, newNoteSecure, newNoteColor, newNoteIllustration, recordedAudioUri, newNoteReminderAt, newNoteCalendarEventId, showCreateModal]);
 
   const insertMarkdown = (marker: string) => {
-    const { start, end } = currentSelectionRef.current;
     const text = newNoteContent;
-    
+    const rawStart = currentSelectionRef.current.start;
+    const rawEnd = currentSelectionRef.current.end;
+    const start = Math.max(0, Math.min(rawStart, text.length));
+    const end = Math.max(start, Math.min(rawEnd, text.length));
+
     const before = text.substring(0, start);
     const selected = text.substring(start, end);
     const after = text.substring(end);
-    
-    let inserted = '';
 
-    const defaultText = "Texto";
+    let inserted = '';
+    let nextCursor = start;
+
+    const defaultText = 'Texto';
     const content = selected || defaultText;
 
     if (marker === 'bold') {
       inserted = `**${content}**`;
+      nextCursor = start + inserted.length;
     } else if (marker === 'italic') {
       inserted = `*${content}*`;
+      nextCursor = start + inserted.length;
     } else if (marker === 'underline') {
       inserted = `__${content}__`;
+      nextCursor = start + inserted.length;
     } else if (marker === 'list') {
-      inserted = `\n- ${content}`;
+      inserted = `${before.length > 0 && !before.endsWith('\n') ? '\n' : ''}- ${content}`;
+      nextCursor = start + inserted.length;
     }
 
     const newContent = before + inserted + after;
     handleContentChange(newContent);
+    currentSelectionRef.current = { start: nextCursor, end: nextCursor };
+
+    // Mantener el foco en el editor después de aplicar formato desde la barra
+    setTimeout(() => {
+      contentInputRef.current?.focus?.();
+    }, 30);
   };
 
   // Keyboard Focus & Auto-Scroll Handling
@@ -1065,10 +1092,12 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
       clearInterval(recordingIntervalRef.current);
       recordingIntervalRef.current = null;
     }
-    if (recording) {
+    const activeRec = recordingRef.current || recording;
+    if (activeRec) {
       try {
-        await recording.stopAndUnloadAsync();
+        await activeRec.stopAndUnloadAsync();
       } catch (e) {}
+      recordingRef.current = null;
       setRecording(null);
     }
     if (playbackSound) {
@@ -1077,8 +1106,19 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
       } catch (e) {}
       setPlaybackSound(null);
     }
+    playbackDidFinishRef.current = false;
     const currentAudio = noteStateRef.current.audioUri || recordedAudioUri;
-    if (currentAudio && currentAudio.includes('temp_')) {
+    const originalAudio = originalAudioUriRef.current;
+    if (markAudioDirty) {
+      const toDelete = Array.from(new Set([currentAudio, originalAudio].filter(
+        (u): u is string => !!u && (u.startsWith('file://') || u.startsWith('/'))
+      )));
+      for (const fileUri of toDelete) {
+        try {
+          await FileSystem.deleteAsync(fileUri, { idempotent: true });
+        } catch (e) {}
+      }
+    } else if (currentAudio && currentAudio.includes('temp_')) {
       try {
         await FileSystem.deleteAsync(currentAudio, { idempotent: true });
       } catch (e) {}
@@ -1103,6 +1143,25 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
       if (permission.status !== 'granted') {
         Alert.alert('Permiso denegado', 'Se necesita acceso al micrófono para grabar audios.');
         return;
+      }
+
+      // Liberar cualquier reproducción o grabación previa antes de iniciar una nueva
+      if (playbackSound) {
+        try {
+          await playbackSound.unloadAsync();
+        } catch (e) {}
+        setPlaybackSound(null);
+        setIsPlaybackPlaying(false);
+        setPlaybackPosition(0);
+        setPlaybackDuration(0);
+      }
+      playbackDidFinishRef.current = false;
+
+      if (recordingRef.current) {
+        try {
+          await recordingRef.current.stopAndUnloadAsync();
+        } catch (e) {}
+        recordingRef.current = null;
       }
 
       await Audio.setAudioModeAsync({
@@ -1133,6 +1192,7 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
         web: {},
       });
       await newRecording.startAsync();
+      recordingRef.current = newRecording;
       setRecording(newRecording);
       setIsRecording(true);
       setRecordingDuration(0);
@@ -1148,26 +1208,46 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
 
   const stopAndPersistRecording = async (): Promise<string | null> => {
     try {
-      if (!recording) return recordedAudioUri;
+      const activeRec = recordingRef.current || recording;
+      if (!activeRec) return noteStateRef.current.audioUri || recordedAudioUri;
       setIsRecording(false);
       if (recordingIntervalRef.current) {
         clearInterval(recordingIntervalRef.current);
+        recordingIntervalRef.current = null;
       }
-      await recording.stopAndUnloadAsync();
-      const rawUri = recording.getURI();
+      recordingRef.current = null;
       setRecording(null);
+
+      await activeRec.stopAndUnloadAsync();
+      const rawUri = activeRec.getURI();
+
+      try {
+        await Audio.setAudioModeAsync({
+          allowsRecordingIOS: false,
+          playsInSilentModeIOS: true,
+        });
+      } catch (e) {}
 
       if (!rawUri) return null;
 
-      const extension = rawUri.split('.').pop() || 'm4a';
-      const permanentPath = FileSystem.documentDirectory + `audio_${Date.now()}.${extension}`;
-      try {
-        await FileSystem.moveAsync({ from: rawUri, to: permanentPath });
-      } catch (e) {
-        console.warn('Could not move audio file from cache to documentDirectory, fallback to rawUri:', e);
+      let finalPath = rawUri;
+      if (Platform.OS !== 'web' && FileSystem.documentDirectory) {
+        const cleanPath = rawUri.split('?')[0].split('#')[0];
+        const rawExt = cleanPath.includes('.') ? cleanPath.split('.').pop()?.toLowerCase() : '';
+        const extension = rawExt && /^(m4a|mp3|wav|ogg|aac|webm|caf|3gp)$/.test(rawExt) ? rawExt : 'm4a';
+        const permanentPath = FileSystem.documentDirectory + `audio_${Date.now()}.${extension}`;
+        try {
+          await FileSystem.moveAsync({ from: rawUri, to: permanentPath });
+          const info = await FileSystem.getInfoAsync(permanentPath);
+          if (info.exists) {
+            finalPath = permanentPath;
+          }
+        } catch (e) {
+          console.warn('Could not move audio file from cache to documentDirectory, fallback to rawUri:', e);
+        }
       }
 
-      const finalPath = (await FileSystem.getInfoAsync(permanentPath)).exists ? permanentPath : rawUri;
+      playbackDidFinishRef.current = false;
       setRecordedAudioUri(finalPath);
       noteStateRef.current.audioUri = finalPath;
       dirtyFieldsRef.current.audio = true;
@@ -1200,9 +1280,20 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
         await playbackSound.pauseAsync();
         setIsPlaybackPlaying(false);
       } else if (playbackSound) {
-        await playbackSound.playAsync();
+        if (playbackDidFinishRef.current) {
+          playbackDidFinishRef.current = false;
+          if (typeof (playbackSound as any).replayAsync === 'function') {
+            await (playbackSound as any).replayAsync();
+          } else {
+            await playbackSound.setPositionAsync(0);
+            await playbackSound.playAsync();
+          }
+        } else {
+          await playbackSound.playAsync();
+        }
         setIsPlaybackPlaying(true);
       } else {
+        playbackDidFinishRef.current = false;
         const { sound: newSound } = await Audio.Sound.createAsync(
           { uri: targetUri },
           { shouldPlay: true }
@@ -1214,6 +1305,7 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
             setPlaybackPosition(status.positionMillis || 0);
             setPlaybackDuration(status.durationMillis || 0);
             if (status.didJustFinish) {
+              playbackDidFinishRef.current = true;
               setIsPlaybackPlaying(false);
               setPlaybackPosition(0);
             }
@@ -1231,6 +1323,7 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
       try {
         await playbackSound.stopAsync();
       } catch (e) {}
+      playbackDidFinishRef.current = true;
       setIsPlaybackPlaying(false);
       setPlaybackPosition(0);
     }
@@ -1270,7 +1363,7 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
       saveTimeoutRef.current = null;
     }
 
-    if (recording || isRecording) {
+    if (recordingRef.current || recording || isRecording) {
       await stopAndPersistRecording();
     }
 
@@ -1382,8 +1475,20 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
           }
           content = decrypted;
         } catch (e) {
-          console.error('[Editor] Failed to decrypt note content', e);
-          Alert.alert('Error de descifrado', 'Hubo un error al desencriptar la nota. Por seguridad no se modificará.');
+          // Log Zero-Knowledge seguro: únicamente metadata booleana y longitud (jamás payload ni claves)
+          const rawLen = (note.content || '').length;
+          const looksLikeOpenSSL = (note.content || '').startsWith('U2Fsd');
+          console.error('[Editor] Failed to decrypt note content', {
+            hasSessionKey: encryption.hasSessionKey(),
+            looksLikeOpenSSL,
+            ciphertextLength: rawLen,
+          });
+          Alert.alert(
+            'Error de descifrado',
+            looksLikeOpenSSL
+              ? 'No se pudo descifrar esta nota con el PIN/clave actual (posiblemente fue cifrada con otra clave o salt). Por seguridad no se abrirá para evitar sobrescribir tus datos.'
+              : 'El contenido guardado de esta nota no tiene formato cifrado válido. Por seguridad no se abrirá para evitar sobrescribir tus datos.'
+          );
           return;
         }
         if (playbackAudioUri && playbackAudioUri.endsWith('.enc')) {
@@ -1421,8 +1526,19 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
 
       originalAudioUriRef.current = rawAudioUri;
       loadedContentSnapshotRef.current = content;
+      editorScrollYRef.current = 0;
+      playbackDidFinishRef.current = false;
+      currentSelectionRef.current = { start: content.length, end: content.length };
       resetDirtyState();
       isClosingModalRef.current = false;
+      setDecryptedEditorImages(prev => {
+        Object.values(prev).forEach(uri => {
+          if (uri && uri.includes('temp_')) {
+            FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
+          }
+        });
+        return {};
+      });
 
       // Actualización síncrona atómica de noteStateRef antes de abrir el modal
       noteStateRef.current = {
@@ -1717,13 +1833,22 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
       }
     }
 
-    const { calendarEventId } = await ReminderService.scheduleReminder(
+    const { notificationId, calendarEventId, permissionDenied } = await ReminderService.scheduleReminder(
       noteId,
       newNoteTitle || 'Recordatorio de Bunker',
       newNoteSecure ? 'Toca para abrir tu nota segura.' : (newNoteContent.substring(0, 100) || 'Toca para abrir tu nota.'),
       finalDate,
-      true
+      true,
+      newNoteCalendarEventId || undefined
     );
+
+    if (permissionDenied || (!notificationId && !calendarEventId && Platform.OS !== 'web')) {
+      Alert.alert(
+        'Permiso denegado',
+        'No se pudo programar el recordatorio. Activá las notificaciones y alarmas exactas para Bunker Notas en los ajustes de tu dispositivo.'
+      );
+      return;
+    }
 
     const reminderTs = finalDate.getTime();
     setNewNoteReminderAt(reminderTs);
@@ -1773,6 +1898,14 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
     setNewNoteCalendarEventId(null);
     setRecordedAudioUri(null);
     setEditingNoteId(null);
+    setDecryptedEditorImages(prev => {
+      Object.values(prev).forEach(uri => {
+        if (uri && uri.includes('temp_')) {
+          FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
+        }
+      });
+      return {};
+    });
   };
   closeCreateModalRef.current = closeCreateModal;
 
@@ -1784,6 +1917,41 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
     } catch (err) {
       console.error('Error al borrar recordatorios de nota eliminada:', err);
     }
+
+    // Limpiar archivos multimedia locales asociados en disco (audio e imágenes embebidas)
+    try {
+      const filesToDelete = new Set<string>();
+      const noteAudio = note.audioUri;
+      if (noteAudio && (noteAudio.startsWith('file://') || noteAudio.startsWith('/'))) {
+        filesToDelete.add(noteAudio);
+      }
+
+      let rawContent = note.content || '';
+      if (note.isSecure && rawContent && encryption.hasSessionKey()) {
+        try {
+          rawContent = typeof encryption.decryptStrict === 'function'
+            ? encryption.decryptStrict(rawContent)
+            : encryption.decrypt(rawContent);
+        } catch (e) {
+          rawContent = '';
+        }
+      }
+
+      const imgRegex = /!\[[^\]]*\]\(((?:file:\/\/|\/)[^)]+)\)/g;
+      let match: RegExpExecArray | null;
+      while ((match = imgRegex.exec(rawContent)) !== null) {
+        if (match[1]) {
+          filesToDelete.add(match[1]);
+        }
+      }
+
+      for (const fileUri of filesToDelete) {
+        await FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => {});
+      }
+    } catch (err) {
+      console.warn('[DeleteNote] Error limpiando archivos multimedia en disco:', err);
+    }
+
     await database.write(async () => {
       await note.destroyPermanently();
     });
@@ -2026,6 +2194,52 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
     };
   }, []);
 
+  const restoreScrollPosition = (mode: 'read' | 'edit') => {
+    const targetY = editorScrollYRef.current;
+    if (targetY <= 0) return;
+    setTimeout(() => {
+      const ref = mode === 'edit' ? editScrollViewRef.current : readScrollViewRef.current;
+      ref?.scrollTo({ y: targetY, animated: false });
+    }, 60);
+  };
+
+  // Sync scroll position when switching between Read Mode and Edit Mode
+  useEffect(() => {
+    if (!showCreateModal) return;
+    restoreScrollPosition(isEditingNote ? 'edit' : 'read');
+  }, [isEditingNote, showCreateModal]);
+  useEffect(() => {
+    if (!showCreateModal || !newNoteSecure || isEditingNote || !newNoteContent) return;
+    const matches = newNoteContent.match(/!\[.*?\]\((file:\/\/.*?\.enc)\)/g);
+    if (!matches || matches.length === 0) return;
+
+    let cancelled = false;
+    const resolveSecureImages = async () => {
+      const updates: Record<string, string> = {};
+      for (const match of matches) {
+        const urlMatch = match.match(/\((file:\/\/.*?\.enc)\)/);
+        const encUri = urlMatch?.[1];
+        if (encUri && !decryptedEditorImages[encUri]) {
+          try {
+            const tempPath = await decryptFile(encUri);
+            if (!cancelled) {
+              updates[encUri] = tempPath;
+            }
+          } catch (e) {
+            console.error('[Editor] Failed to decrypt embedded image:', e);
+          }
+        }
+      }
+      if (!cancelled && Object.keys(updates).length > 0) {
+        setDecryptedEditorImages(prev => ({ ...prev, ...updates }));
+      }
+    };
+    resolveSecureImages();
+    return () => {
+      cancelled = true;
+    };
+  }, [showCreateModal, newNoteSecure, isEditingNote, newNoteContent]);
+
   // Filtration & Sorting
   const filteredNotes = notes.filter(note => {
     if (filter === 'marked' && !note.isMarked) return false;
@@ -2127,12 +2341,11 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
         let titleText = 'Nota de IA';
         let contentText = res.text;
 
-        try {
-          const jsonStr = res.text.replace(/```json/g, '').replace(/```/g, '').trim();
-          const parsed = JSON.parse(jsonStr);
+        const parsed = extractJsonFromResponse(res.text);
+        if (parsed && (parsed.title || parsed.content)) {
           if (parsed.title) titleText = parsed.title;
           if (parsed.content) contentText = parsed.content;
-        } catch (e) {
+        } else {
           titleText = aiPrompt.substring(0, 30).trim() || 'Nota de IA';
         }
 
@@ -2155,12 +2368,16 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
         setAiPrompt('');
         setShowDashboardAiModal(false);
 
-        // 3. Abrir la nota creada en el editor principal
+        // 3. Abrir la nota creada en el editor principal (Modo Lectura para renderizar Markdown limpio)
         if (newNoteId) {
           setTimeout(() => {
             originalAudioUriRef.current = null;
             loadedContentSnapshotRef.current = contentText;
+            editorScrollYRef.current = 0;
+            playbackDidFinishRef.current = false;
+            currentSelectionRef.current = { start: contentText.length, end: contentText.length };
             resetDirtyState();
+            setDecryptedEditorImages({});
             noteStateRef.current = {
               title: titleText,
               content: contentText,
@@ -2182,7 +2399,7 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
             setNewNoteReminderAt(null);
             setNewNoteCalendarEventId(null);
             setRecordedAudioUri(null);
-            setIsEditingNote(true);
+            setIsEditingNote(false);
             setShowCreateModal(true);
           }, Platform.OS === 'ios' ? 400 : 200);
         }
@@ -2241,6 +2458,7 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
         web: {},
       });
       await newRecording.startAsync();
+      aiRecordingRef.current = newRecording;
       setAiRecording(newRecording);
       setIsAiRecording(true);
     } catch (err) {
@@ -2250,13 +2468,25 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
   };
 
   const stopAiRecording = async () => {
+    let tempUri: string | null = null;
     try {
-      if (!aiRecording) return;
+      const activeAiRec = aiRecordingRef.current || aiRecording;
+      if (!activeAiRec) return;
       setIsAiRecording(false);
       setIsAiLoading(true);
-      await aiRecording.stopAndUnloadAsync();
-      const uri = aiRecording.getURI();
+      aiRecordingRef.current = null;
       setAiRecording(null);
+
+      await activeAiRec.stopAndUnloadAsync();
+      const uri = activeAiRec.getURI();
+      tempUri = uri;
+
+      try {
+        await Audio.setAudioModeAsync({
+          allowsRecordingIOS: false,
+          playsInSilentModeIOS: true,
+        });
+      } catch (e) {}
 
       if (uri) {
         const { getSecureCredential } = require('./src/notes/encryption');
@@ -2264,15 +2494,15 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
         const rawProvider = await getSecureCredential('app_ai_provider');
         const storedProvider: AIProvider = validProviders.includes(rawProvider as any) ? (rawProvider as AIProvider) : 'gemini';
         const storedKey = await getSecureCredential(`app_ai_key_${storedProvider}`);
+        const storedModel = await getSecureCredential(`app_ai_model_${storedProvider}`);
 
         if (!storedKey || storedKey.trim() === '' || storedKey === 'null' || storedKey === 'undefined') {
           Alert.alert('Configuración IA', 'Debes configurar tu API Key de IA primero.');
           setAiConfigModal(true);
-          setIsAiLoading(false);
           return;
         }
 
-        const res = await AIService.transcribe(uri, storedKey, storedProvider);
+        const res = await AIService.transcribe(uri, storedKey, storedProvider, storedModel || undefined);
         if (res.error) {
           Alert.alert('Error de Transcripción', res.error);
         } else if (res.text) {
@@ -2281,8 +2511,13 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
       }
     } catch (err) {
       console.error('Failed to stop AI recording', err);
+      Alert.alert('Error', 'No se pudo procesar el dictado de voz.');
+    } finally {
+      if (tempUri && (tempUri.startsWith('file://') || tempUri.startsWith('/'))) {
+        FileSystem.deleteAsync(tempUri, { idempotent: true }).catch(() => {});
+      }
+      setIsAiLoading(false);
     }
-    setIsAiLoading(false);
   };
 
   const handleInsertImage = async () => {
@@ -2307,23 +2542,41 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
 
       if (result.assets && result.assets[0] && result.assets[0].uri) {
         const selectedUri = result.assets[0].uri;
-        const extension = selectedUri.split('.').pop() || 'jpg';
-        const localFileName = `image_${Date.now()}.${extension}`;
-        const localUri = FileSystem.documentDirectory + localFileName;
+        let finalUri = selectedUri;
 
-        await FileSystem.copyAsync({
-          from: selectedUri,
-          to: localUri,
-        });
+        const isWebOrInlineUri =
+          Platform.OS === 'web' ||
+          !FileSystem.documentDirectory ||
+          selectedUri.startsWith('data:') ||
+          selectedUri.startsWith('blob:');
 
-        const markdownTag = `\n![Imagen](${localUri})\n`;
-        const { start, end } = currentSelectionRef.current;
-        const text = newNoteContent;
-        
+        if (!isWebOrInlineUri) {
+          const cleanPath = selectedUri.split('?')[0].split('#')[0];
+          const rawExt = cleanPath.includes('.') ? cleanPath.split('.').pop()?.toLowerCase() : '';
+          const extension = rawExt && /^(jpg|jpeg|png|webp|gif|heic)$/.test(rawExt) ? rawExt : 'jpg';
+          const localFileName = `image_${Date.now()}.${extension}`;
+          const localUri = FileSystem.documentDirectory + localFileName;
+
+          await FileSystem.copyAsync({
+            from: selectedUri,
+            to: localUri,
+          });
+          finalUri = localUri;
+        }
+
+        const markdownTag = `\n![Imagen](${finalUri})\n`;
+        const text = noteStateRef.current.content ?? newNoteContent;
+        const rawStart = currentSelectionRef.current.start ?? text.length;
+        const rawEnd = currentSelectionRef.current.end ?? rawStart;
+        const start = Math.max(0, Math.min(rawStart, text.length));
+        const end = Math.max(start, Math.min(rawEnd, text.length));
+
         const before = text.substring(0, start);
         const after = text.substring(end);
         const newContent = before + markdownTag + after;
-        
+        const nextCursor = start + markdownTag.length;
+        currentSelectionRef.current = { start: nextCursor, end: nextCursor };
+
         handleContentChange(newContent);
       }
     } catch (e) {
@@ -2941,7 +3194,18 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
               resetDirtyState();
               originalAudioUriRef.current = null;
               loadedContentSnapshotRef.current = '';
+              editorScrollYRef.current = 0;
+              playbackDidFinishRef.current = false;
+              currentSelectionRef.current = { start: 0, end: 0 };
               isClosingModalRef.current = false;
+              setDecryptedEditorImages(prev => {
+                Object.values(prev).forEach(uri => {
+                  if (uri && uri.includes('temp_')) {
+                    FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
+                  }
+                });
+                return {};
+              });
               noteStateRef.current = {
                 title: '',
                 content: '',
@@ -3124,113 +3388,146 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
                   </View>
                 )}
 
-                <View style={{ flex: 1, paddingHorizontal: 24, paddingTop: 6, paddingBottom: 8 }}>
-                  {!isEditingNote ? (
-                    <Pressable
-                      onPress={() => {
-                        setIsEditingNote(true);
-                      }}
-                      style={{
-                        marginBottom: 8, 
-                        backgroundColor: isDark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.03)', 
-                        paddingHorizontal: 16, 
-                        paddingVertical: 10,
-                        borderRadius: 12,
+                {!isEditingNote ? (
+                  <View style={{ flex: 1 }}>
+                    <ScrollView
+                      ref={readScrollViewRef}
+                      testID="editor-read-scrollview"
+                      style={{ flex: 1 }}
+                      contentContainerStyle={{ flexGrow: 1, paddingHorizontal: 24, paddingTop: 6, paddingBottom: 24 }}
+                      keyboardShouldPersistTaps="handled"
+                      overScrollMode="always"
+                      showsVerticalScrollIndicator={true}
+                      scrollEventThrottle={16}
+                      onScroll={(e) => {
+                        editorScrollYRef.current = e.nativeEvent.contentOffset.y;
                       }}
                     >
-                      <Text
+                      <Pressable
+                        onPress={() => {
+                          setIsEditingNote(true);
+                        }}
                         style={{
-                          fontFamily: COLORS.fontFamily, 
-                          fontSize: 20, 
-                          fontWeight: 'bold', 
-                          color: newNoteTitle ? COLORS.bunkerDark : COLORS.textMuted,
+                          marginBottom: 10,
+                          backgroundColor: isDark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.03)',
+                          paddingHorizontal: 16,
+                          paddingVertical: 10,
+                          borderRadius: 12,
                         }}
                       >
-                        {newNoteTitle || 'Sin título'}
+                        <Text
+                          style={{
+                            fontFamily: COLORS.fontFamily,
+                            fontSize: 20,
+                            fontWeight: 'bold',
+                            color: newNoteTitle ? COLORS.bunkerDark : COLORS.textMuted,
+                          }}
+                        >
+                          {newNoteTitle || 'Sin título'}
+                        </Text>
+                      </Pressable>
+
+                      <Pressable
+                        style={{
+                          flex: 1,
+                          minHeight: Math.max(280, height * 0.5),
+                          backgroundColor: isDark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.03)',
+                          borderRadius: 12,
+                          padding: 16,
+                          paddingBottom: 28,
+                        }}
+                        onPress={() => {
+                          setIsEditingNote(true);
+                          setTimeout(() => contentInputRef.current?.focus(), 100);
+                        }}
+                      >
+                        <MarkdownRenderer
+                          content={newNoteContent}
+                          placeholder='Toca aquí o en "Editar" para escribir...'
+                          colors={{
+                            text: COLORS.bunkerDark,
+                            textMuted: COLORS.textMuted,
+                            accent: COLORS.bunkerAccent,
+                            surface: COLORS.surface,
+                            codeBg: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.06)',
+                            border: COLORS.border,
+                            fontFamily: COLORS.fontFamily,
+                          }}
+                          resolvedImages={decryptedEditorImages}
+                        />
+                      </Pressable>
+                    </ScrollView>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, paddingTop: 6, paddingBottom: 4 }}>
+                      <MaterialIcons name="touch-app" size={14} color={COLORS.textMuted} />
+                      <Text style={{ fontFamily: COLORS.fontFamily, fontSize: 12, color: COLORS.textMuted, fontWeight: '500' }}>
+                        Modo lectura • Tocá para editar
                       </Text>
-                    </Pressable>
-                  ) : (
+                    </View>
+                  </View>
+                ) : (
+                  <ScrollView
+                    ref={editScrollViewRef}
+                    testID="editor-edit-scrollview"
+                    style={{ flex: 1 }}
+                    contentContainerStyle={{
+                      flexGrow: 1,
+                      paddingHorizontal: 24,
+                      paddingTop: 6,
+                      paddingBottom: isKeyboardVisible ? 120 : 160,
+                    }}
+                    keyboardShouldPersistTaps="handled"
+                    overScrollMode="always"
+                    showsVerticalScrollIndicator={true}
+                    scrollEventThrottle={16}
+                    onScroll={(e) => {
+                      editorScrollYRef.current = e.nativeEvent.contentOffset.y;
+                    }}
+                  >
                     <TextInput
                       style={[{
-                        fontFamily: COLORS.fontFamily, 
-                        fontSize: 20, 
-                        fontWeight: 'bold', 
-                        marginBottom: 8, 
-                        backgroundColor: isDark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.03)', 
-                        paddingHorizontal: 16, 
+                        fontFamily: COLORS.fontFamily,
+                        fontSize: 20,
+                        fontWeight: 'bold',
+                        marginBottom: 10,
+                        backgroundColor: isDark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.03)',
+                        paddingHorizontal: 16,
                         paddingVertical: 10,
                         borderRadius: 12,
-                        borderWidth: 0, 
-                        color: COLORS.bunkerDark 
+                        borderWidth: 0,
+                        color: COLORS.bunkerDark,
                       }]}
                       placeholder="Título"
                       placeholderTextColor={COLORS.textMuted}
+                      scrollEnabled={false}
+                      returnKeyType="next"
+                      onSubmitEditing={() => contentInputRef.current?.focus()}
                       value={newNoteTitle}
                       onChangeText={handleTitleChange}
                       onFocus={handleInputFocus}
                       onBlur={() => setIsKeyboardVisible(false)}
                     />
-                  )}
 
-                  {!isEditingNote ? (
-                    <View style={{ flex: 1 }}>
-                      <ScrollView 
-                        style={{ flex: 1 }}
-                        contentContainerStyle={{ flexGrow: 1 }}
-                        keyboardShouldPersistTaps="handled"
-                        showsVerticalScrollIndicator={true}
-                      >
-                        <Pressable
-                          style={{
-                            flex: 1,
-                            minHeight: '100%',
-                            backgroundColor: isDark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.03)',
-                            borderRadius: 12,
-                            padding: 16,
-                            paddingBottom: 24,
-                          }}
-                          onPress={() => {
-                            setIsEditingNote(true);
-                            setTimeout(() => contentInputRef.current?.focus(), 100);
-                          }}
-                        >
-                          <Text
-                            style={{
-                              fontFamily: COLORS.fontFamily,
-                              fontSize: 16,
-                              lineHeight: 24,
-                              color: newNoteContent ? COLORS.bunkerDark : COLORS.textMuted,
-                            }}
-                          >
-                            {newNoteContent || 'Toca aquí o en "Editar" para escribir...'}
-                          </Text>
-                        </Pressable>
-                      </ScrollView>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, paddingTop: 6, paddingBottom: 2 }}>
-                        <MaterialIcons name="touch-app" size={14} color={COLORS.textMuted} />
-                        <Text style={{ fontFamily: COLORS.fontFamily, fontSize: 12, color: COLORS.textMuted, fontWeight: '500' }}>
-                          Modo lectura • Tocá para editar
-                        </Text>
-                      </View>
-                    </View>
-                  ) : (
                     <TextInput
                       ref={contentInputRef}
                       style={[{
                         fontFamily: COLORS.fontFamily,
                         fontSize: 16,
+                        lineHeight: 24,
                         backgroundColor: isDark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.03)',
                         borderRadius: 12,
                         padding: 16,
-                        paddingBottom: 24,
+                        paddingBottom: 40,
                         color: COLORS.bunkerDark,
                         textAlignVertical: 'top',
-                        flex: 1,
+                        ...(Platform.OS === 'web'
+                          ? { flex: 1, minHeight: 320 }
+                          : { minHeight: Math.max(320, height * 0.55) }),
                       }]}
                       placeholder="Nota"
                       placeholderTextColor={COLORS.textMuted}
                       multiline={true}
-                      scrollEnabled={true}
+                      scrollEnabled={Platform.OS === 'web'}
+                      disableFullscreenUI={true}
                       value={newNoteContent}
                       onChangeText={handleContentChange}
                       onSelectionChange={(e) => {
@@ -3239,8 +3536,8 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
                       onFocus={handleInputFocus}
                       onBlur={() => setIsKeyboardVisible(false)}
                     />
-                  )}
-                </View>
+                  </ScrollView>
+                )}
 
                 {/* Expandable Toolbars (Above Bottom Action Bar) */}
                 {activeToolbar === 'format' && (
@@ -3335,6 +3632,7 @@ export const AppContent = ({ notes }: { notes: NoteModel[] }) => {
                   </View>
 
                   <TouchableOpacity 
+                    testID="editor-insert-image-button"
                     style={{ padding: 8, marginBottom: 5, borderRadius: 8 }}
                     onPress={() => {
                       if (!isEditingNote) setIsEditingNote(true);

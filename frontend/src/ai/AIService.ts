@@ -27,6 +27,23 @@ export function detectProviderFromKey(key: string): AIProvider | null {
   return null;
 }
 
+/**
+ * Extractor resiliente de JSON para respuestas de LLMs (BYOK).
+ * Soporta bloques ```json ... ``` o texto introductorio/final alrededor del objeto JSON.
+ */
+export function extractJsonFromResponse(rawText: string): { title?: string; content?: string } {
+  const cleaned = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      return JSON.parse(jsonMatch[0]);
+    }
+    throw new Error('No se pudo extraer un objeto JSON válido de la respuesta del modelo.');
+  }
+}
+
 export const SYSTEM_INSTRUCTION = `Sos un asistente de notas preciso y directo. 
 REGLAS ESTRICTAS E INVIOLABLES:
 1. Generá ÚNICAMENTE el contenido solicitado por el usuario para la nota.
@@ -61,11 +78,15 @@ export const AIService = {
     }
   },
 
-  async transcribeGemini(audioUri: string, apiKey: string): Promise<AIResponse> {
+  async transcribeGemini(audioUri: string, apiKey: string, model?: string): Promise<AIResponse> {
     try {
       const cleanKey = sanitizeApiKey(apiKey);
       const base64Data = await this.getAudioBase64(audioUri);
-      let modelName = 'gemini-3.5-flash';
+      const mimeType =
+        audioUri.startsWith('blob:') || audioUri.toLowerCase().endsWith('.webm')
+          ? 'audio/webm'
+          : 'audio/mp4';
+      let modelName = model && model.trim() ? model.trim() : 'gemini-3.5-flash';
       let url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
       
       let response = await fetch(url, {
@@ -79,7 +100,7 @@ export const AIService = {
             parts: [
               {
                 inlineData: {
-                  mimeType: 'audio/mp4', // m4a is MPEG-4 audio
+                  mimeType,
                   data: base64Data
                 }
               },
@@ -93,7 +114,8 @@ export const AIService = {
 
       let data = await response.json();
       if (!response.ok && data.error?.message && (data.error.message.includes('not found') || data.error.message.includes('not supported'))) {
-        modelName = 'gemini-1.5-flash';
+        const suggestedMatch = data.error.message.match(/use models\/([a-zA-Z0-9.-]+)/);
+        modelName = suggestedMatch ? suggestedMatch[1] : (modelName === 'gemini-3.5-flash' ? 'gemini-3.6-flash' : 'gemini-3.5-flash');
         url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
         const fallbackResp = await fetch(url, {
           method: 'POST',
@@ -106,7 +128,7 @@ export const AIService = {
               parts: [
                 {
                   inlineData: {
-                    mimeType: 'audio/mp4',
+                    mimeType,
                     data: base64Data
                   }
                 },
@@ -217,9 +239,9 @@ export const AIService = {
     }
   },
 
-  async transcribe(audioUri: string, apiKey: string, provider: AIProvider): Promise<AIResponse> {
+  async transcribe(audioUri: string, apiKey: string, provider: AIProvider, model?: string): Promise<AIResponse> {
     if (provider === 'gemini') {
-      return this.transcribeGemini(audioUri, apiKey);
+      return this.transcribeGemini(audioUri, apiKey, model);
     }
     if (provider === 'groq') {
       return this.transcribeGroq(audioUri, apiKey);

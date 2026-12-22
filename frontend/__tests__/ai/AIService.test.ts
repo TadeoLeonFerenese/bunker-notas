@@ -1,4 +1,4 @@
-import { AIService, detectProviderFromKey } from '../../src/ai/AIService';
+import { AIService, detectProviderFromKey, extractJsonFromResponse } from '../../src/ai/AIService';
 
 // Mock expo-file-system/legacy
 jest.mock('expo-file-system/legacy', () => ({
@@ -366,6 +366,43 @@ describe('AIService - Integración con IAs (Gemini y OpenAI)', () => {
       expect(res.models).toContain('gemini-2.5-pro');
       expect(res.models).not.toContain('text-embedding-004');
       expect(res.recommended).toBe('gemini-3.5-flash');
+    });
+  });
+
+  describe('extractJsonFromResponse() - Extractor resiliente BYOK', () => {
+    it('extrae JSON válido cuando el LLM agrega texto introductorio y bloques markdown', () => {
+      const messy = '¡Claro! Aquí tenés tu nota:\n```json\n{"title": "Compras", "content": "- Leche\\n- Pan"}\n```\nEspero te sirva.';
+      const parsed = extractJsonFromResponse(messy);
+      expect(parsed).toEqual({ title: 'Compras', content: '- Leche\n- Pan' });
+    });
+
+    it('detecta mimeType audio/webm al transcribir blobs web en Gemini', async () => {
+      global.fetch = jest.fn()
+        .mockResolvedValueOnce({
+          blob: async () => new Blob(['fake-audio'], { type: 'audio/webm' }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            candidates: [{ content: { parts: [{ text: 'Hola web' }] } }],
+          }),
+        });
+
+      const originalFileReader = (global as any).FileReader;
+      (global as any).FileReader = class {
+        result = 'data:audio/webm;base64,ZmFrZS1hdWRpbw==';
+        onloadend: any;
+        readAsDataURL() {
+          setTimeout(() => this.onloadend && this.onloadend(), 0);
+        }
+      };
+
+      const res = await AIService.transcribe('blob:http://localhost:8081/abc', 'fake-key', 'gemini');
+      expect(res.text).toBe('Hola web');
+      const geminiBody = JSON.parse((global.fetch as jest.Mock).mock.calls[1][1].body);
+      expect(geminiBody.contents[0].parts[0].inlineData.mimeType).toBe('audio/webm');
+
+      (global as any).FileReader = originalFileReader;
     });
   });
 });
